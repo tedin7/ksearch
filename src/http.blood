@@ -1,0 +1,535 @@
+pub struct StaticAsset {
+  pub content_type: str,
+  pub body: Vec<u8>,
+}
+
+pub struct AppState {
+  pub index: SearchIndex,
+  pub index_html: str,
+  pub stats_json: str,
+  pub sections_json: str,
+  pub static_dir: str,
+  pub static_cache: Map<str, StaticAsset>,
+  pub sanitizer_js: str,
+}
+
+@derive(std.Json)
+pub struct StatsResponse {
+  pub indexed_documents: u64,
+  pub index_build_time: f64,
+  pub knowledge_dir: str,
+}
+
+@derive(std.Json)
+pub struct SectionsResponse {
+  pub sections: Vec<str>,
+}
+
+pub fn default_index_html() -> str {
+  "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <title>Knowledge Base Search</title>\n    <link rel=\"stylesheet\" href=\"/static/style.css\">\n</head>\n<body>\n    <div class=\"container\">\n        <header>\n            <h1>🔍 Knowledge Base Search</h1>\n            <p class=\"subtitle\">Full-text search across <span id=\"doc-count\">—</span> knowledge files</p>\n        </header>\n\n        <div class=\"search-box\">\n            <input type=\"text\" id=\"search-input\" placeholder=\"Search knowledge base...\" autocomplete=\"off\">\n            <select id=\"section-filter\">\n                <option value=\"all\">All sections</option>\n            </select>\n            <button id=\"search-btn\">Search</button>\n        </div>\n\n        <div id=\"stats\" class=\"stats\"></div>\n        <div id=\"results\" class=\"results\"></div>\n    </div>\n\n    <script src=\"/static/app.js\"></script>\n</body>\n</html>\n"
+}
+
+pub fn content_type_for_path(path: str) -> str {
+  let lower: str = to_lower_utf8(path)
+  if lower.ends_with(".js") || lower.ends_with(".mjs") {
+    "application/javascript; charset=utf-8"
+  } else if lower.ends_with(".css") {
+    "text/css; charset=utf-8"
+  } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+    "text/html; charset=utf-8"
+  } else if lower.ends_with(".json") {
+    "application/json; charset=utf-8"
+  } else if lower.ends_with(".svg") {
+    "image/svg+xml"
+  } else if lower.ends_with(".png") {
+    "image/png"
+  } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    "image/jpeg"
+  } else if lower.ends_with(".ico") {
+    "image/x-icon"
+  } else if lower.ends_with(".txt") || lower.ends_with(".md") {
+    "text/plain; charset=utf-8"
+  } else {
+    "application/octet-stream"
+  }
+}
+
+fn format_two_decimals(v: f64) -> str {
+  let s: str = ""
+  std.text.push_f64(mut s, v, 2u8)
+  s
+}
+
+pub fn build_app_state(
+  move idx: SearchIndex,
+  app_dir: str,
+) -> AppState needs { std.sys.Fs } {
+  let doc_count: u64 = idx.docs.len()
+  let idx_time: f64 = idx.build_time_sec
+  let stats_json: str = std.json.encode(StatsResponse {
+    indexed_documents: doc_count,
+    index_build_time: idx_time,
+    knowledge_dir: idx.knowledge_dir.clone(),
+  })
+  let secs_copy: Vec<str> = Vec.with_capacity(idx.sections.len())
+  for i in 0..idx.sections.len() {
+    match (idx.sections.get_cloned(i)) {
+      .Some(s) => secs_copy.push(move s),
+      .None => {},
+    }
+  }
+  let sections_json: str = std.json.encode(SectionsResponse { sections: move secs_copy })
+
+  let tpl_path: str = join_path(join_path(app_dir, "templates"), "index.html")
+  let raw_html_opt: Option<str> = try std.sys.Fs.read_text(tpl_path)
+  let raw_html: str = raw_html_opt ?? default_index_html()
+  let count_str: str = "${doc_count}"
+  let time_str: str = format_two_decimals(idx_time)
+  let rendered_html: str = raw_html
+    .replace("{{ indexed_count }}", count_str)
+    .replace("{{indexed_count}}", count_str)
+    .replace("{{ index_time }}", time_str)
+    .replace("{{index_time}}", time_str)
+  // Match Jinja2 default keep_trailing_newline=False for byte-for-byte HTML parity
+  let index_html: str = if rendered_html.ends_with("\n") && rendered_html.len() > 0 {
+    rendered_html[0..rendered_html.len() - 1].clone()
+  } else {
+    rendered_html
+  }
+
+  let static_dir: str = join_path(app_dir, "static")
+  let static_cache: Map<str, StaticAsset> = Map.new()
+  match (try std.sys.Fs.list(static_dir)) {
+    .Ok(entries) => {
+      for i in 0..entries.len() {
+        match (entries.get_cloned(i)) {
+          .Some(ent) => {
+            if ent.kind == .File {
+              let full: str = join_path(static_dir, ent.name)
+              match (try std.sys.Fs.read(full)) {
+                .Ok(bytes) => {
+                  let ct: str = content_type_for_path(ent.name)
+                  static_cache.insert(ent.name, StaticAsset {
+                    content_type: move ct,
+                    body: move bytes,
+                  })
+                },
+                .Err(_) => {},
+              }
+            }
+          },
+          .None => {},
+        }
+      }
+    },
+    .Err(_) => {},
+  }
+
+  let purify_path: str = join_path(app_dir, "vendor/purify.min.js")
+  let sanitizer_opt: Option<str> = try std.sys.Fs.read_text(purify_path)
+  let sanitizer_js: str = sanitizer_opt ?? "" 
+
+  AppState {
+    index: move idx,
+    index_html: move index_html,
+    stats_json: move stats_json,
+    sections_json: move sections_json,
+    static_dir: move static_dir,
+    static_cache: move static_cache,
+    sanitizer_js: move sanitizer_js,
+  }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+  if b >= 48u8 && b <= 57u8 {
+    .Some(b - 48u8)
+  } else if b >= 65u8 && b <= 70u8 {
+    .Some(b - 55u8)
+  } else if b >= 97u8 && b <= 102u8 {
+    .Some(b - 87u8)
+  } else {
+    .None
+  }
+}
+
+pub fn url_decode(s: str, plus_as_space: bool) -> str {
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+  let i: u64 = 0
+  let n: u64 = s.len()
+  while i < n {
+    let b: u8 = s.byte(i)
+    if plus_as_space && b == 43u8 {
+      out.push_byte(32u8)
+      i += 1
+    } else if b == 37u8 && i + 2 < n {
+      let hi: Option<u8> = hex_val(s.byte(i + 1))
+      let lo: Option<u8> = hex_val(s.byte(i + 2))
+      match ((hi, lo)) {
+        (.Some(h), .Some(l)) => {
+          out.push_byte((h * 16u8) + l)
+          i += 3
+        },
+        _ => {
+          out.push_byte(b)
+          i += 1
+        },
+      }
+    } else {
+      out.push_byte(b)
+      i += 1
+    }
+  }
+  decode_utf8_lossy(out.view_of(), false)
+}
+
+pub fn parse_query_params(qs: str) -> Map<str, str> {
+  let params: Map<str, str> = Map.new()
+  if qs.is_empty() {
+    return params
+  }
+  let pairs: Vec<str> = qs.split("&")
+  for i in 0..pairs.len() {
+    let pair: str = pairs.get_cloned(i) ?? ""
+    if pair.is_empty() {
+      continue
+    }
+    match (try pair.find("=")) {
+      .Ok(eq) => {
+        let k: str = url_decode(pair[0..eq].clone(), true)
+        let v: str = if eq + 1 < pair.len() {
+          url_decode(pair[eq + 1..pair.len()].clone(), true)
+        } else {
+          ""
+        }
+        params.insert(move k, move v)
+      },
+      .Err(_) => {
+        let k: str = url_decode(pair, true)
+        params.insert(move k, "")
+      },
+    }
+  }
+  params
+}
+
+pub fn is_safe_static_rel(rel: str) -> bool {
+  if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") || rel.contains("\u{0000}") {
+    return false
+  }
+  let segs: Vec<str> = rel.split("/")
+  for i in 0..segs.len() {
+    let seg: str = segs.get_cloned(i) ?? ""
+    if seg.is_empty() || seg == "." || seg == ".." {
+      return false
+    }
+  }
+  true
+}
+
+pub struct HttpReply {
+  pub status: u16,
+  pub reason: str,
+  pub content_type: str,
+  pub body: Vec<u8>,
+}
+
+fn reply_text(status: u16, reason: str, content_type: str, body: str) -> HttpReply {
+  HttpReply {
+    status: status,
+    reason: reason.clone(),
+    content_type: content_type.clone(),
+    body: std.bytes.of_str(body),
+  }
+}
+
+pub fn route_request(
+  method: str,
+  target: str,
+  state: AppState,
+) -> HttpReply needs { std.sys.Fs } {
+  if method != "GET" && method != "HEAD" {
+    return reply_text(405u16, "Method Not Allowed", "application/json", "{\"detail\":\"Method Not Allowed\"}")
+  }
+  let (raw_path, qs): (str, str) = match (try target.find("?")) {
+    .Ok(idx) => (target[0..idx].clone(), target[idx + 1..target.len()].clone()),
+    .Err(_) => (target.clone(), ""),
+  }
+
+  if raw_path == "/" {
+    return reply_text(200u16, "OK", "text/html; charset=utf-8", state.index_html)
+  }
+
+  if raw_path == "/api/stats" {
+    return reply_text(200u16, "OK", "application/json", state.stats_json)
+  }
+
+  if raw_path == "/api/sections" {
+    return reply_text(200u16, "OK", "application/json", state.sections_json)
+  }
+
+  if raw_path == "/api/search" {
+    let params: Map<str, str> = parse_query_params(qs)
+    let q: str = params.lookup("q") ?? ""
+    if q.is_empty() {
+      return reply_text(422u16, "Unprocessable Entity", "application/json", "{\"detail\":[{\"msg\":\"Field required\",\"loc\":[\"query\",\"q\"]}]}")
+    }
+    let section: str = params.lookup("section") ?? ""
+    let limit: u64 = match (params.lookup("limit")) {
+      .Some(lstr) if !lstr.is_empty() => {
+        let parsed: Option<u64> = try std.num.parse_u64(lstr)
+        match (parsed) {
+          .Some(v) if v <= 100 => v,
+          _ => return reply_text(422u16, "Unprocessable Entity", "application/json", "{\"detail\":[{\"msg\":\"Invalid limit\",\"loc\":[\"query\",\"limit\"]}]}"),
+        }
+      },
+      _ => 20,
+    }
+    let res: SearchResponse = search_index(state.index, q, section, limit)
+    let body: str = std.json.encode(res)
+    return reply_text(200u16, "OK", "application/json", body)
+  }
+
+  if raw_path == "/api/graph" || raw_path == "/graph" {
+    let params: Map<str, str> = parse_query_params(qs)
+    let include_bodies: bool = match (params.lookup("include_source_bodies")) {
+      .Some(v) => v == "1" || v == "true",
+      .None => false,
+    }
+    let secs: Vec<str> = match (params.lookup("sections")) {
+      .Some(s) if !s.is_empty() => {
+        let parts: Vec<str> = s.split(",")
+        let out: Vec<str> = []
+        for i in 0..parts.len() {
+          let p: str = (parts.get_cloned(i) ?? "").trim()
+          if !p.is_empty() {
+            out.push(move p)
+          }
+        }
+        out
+      },
+      _ => {
+        let out: Vec<str> = []
+        for i in 0..state.index.sections.len() {
+          let s: str = state.index.sections.get_cloned(i) ?? ""
+          if !s.is_empty() && s != "root" {
+            out.push(move s)
+          }
+        }
+        out
+      },
+    }
+    let gcfg: GraphConfig = default_graph_config(move secs, include_bodies)
+    let bundle: GraphBundle = build_bundle(state.index.knowledge_dir, gcfg)
+    if raw_path == "/api/graph" {
+      let json_body: str = encode_bundle_json(bundle)
+      return reply_text(200u16, "OK", "application/json", json_body)
+    }
+    let name: str = params.lookup("name") ?? "Knowledge Graph"
+    let palette: Vec<str> = ["#5aa9e6", "#f4a261", "#2a9d8f", "#e76f51", "#a8dadc", "#e9c46a"]
+    let html_body: str = match (try render_graph_html(bundle, name, palette.view_of(), state.sanitizer_js)) {
+      .Ok(h) => h,
+      .Err(e) => return reply_text(500u16, "Internal Server Error", "text/plain", e.message),
+    }
+    return reply_text(200u16, "OK", "text/html; charset=utf-8", html_body)
+  }
+
+  if raw_path.starts_with("/static/") {
+    let encoded_rel: str = raw_path[8..raw_path.len()].clone()
+    let rel: str = url_decode(encoded_rel, false)
+    if !is_safe_static_rel(rel) {
+      return reply_text(404u16, "Not Found", "application/json", "{\"detail\":\"Not Found\"}")
+    }
+    match (state.static_cache.get_view(rel)) {
+      .Some(asset) => {
+        let copy_bytes: Vec<u8> = Vec.with_capacity(asset.body.len())
+        let view_b: [u8] = asset.body.view_of()
+        for i in 0..view_b.len() {
+          copy_bytes.push(view_b[i])
+        }
+        return HttpReply {
+          status: 200u16,
+          reason: "OK",
+          content_type: asset.content_type.clone(),
+          body: move copy_bytes,
+        }
+      },
+      .None => {},
+    }
+    let full: str = join_path(state.static_dir, rel)
+    let st: std.sys.Stat = match (try std.sys.Fs.stat(full)) {
+      .Ok(v) => v,
+      .Err(_) => return reply_text(404u16, "Not Found", "application/json", "{\"detail\":\"Not Found\"}"),
+    }
+    if st.kind != .File {
+      return reply_text(404u16, "Not Found", "application/json", "{\"detail\":\"Not Found\"}")
+    }
+    let bytes: Vec<u8> = match (try std.sys.Fs.read(full)) {
+      .Ok(b) => b,
+      .Err(_) => return reply_text(404u16, "Not Found", "application/json", "{\"detail\":\"Not Found\"}"),
+    }
+    return HttpReply {
+      status: 200u16,
+      reason: "OK",
+      content_type: content_type_for_path(rel),
+      body: move bytes,
+    }
+  }
+
+  reply_text(404u16, "Not Found", "application/json", "{\"detail\":\"Not Found\"}")
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+  if buf.len() < 4 {
+    return .None
+  }
+  let limit: u64 = buf.len() - 3
+  for i in 0..limit {
+    if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+      return .Some(i)
+    }
+  }
+  .None
+}
+
+fn check_keep_alive(head: str, version: str) -> bool {
+  let lower: str = to_lower_utf8(head)
+  if lower.contains("connection: close") {
+    return false
+  }
+  if version == "HTTP/1.0" {
+    return lower.contains("connection: keep-alive")
+  }
+  true
+}
+
+pub fn serve_connection(fd: std.os.Fd, state: AppState) needs { std.sys.Net, std.sys.Fs } {
+  let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+  let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+  loop {
+    let head_end: Option<u64> = find_header_end(rx.view_of())
+    while head_end.is_none() {
+      if rx.len() > 16384 {
+        return
+      }
+      match (try std.sys.Net.recv_upto(fd, mut rx, 4096)) {
+        .Ok(n) => {
+          if n == 0 {
+            return
+          }
+        },
+        .Err(_) => return,
+      }
+      head_end = find_header_end(rx.view_of())
+    }
+
+    let end_idx: u64 = match (head_end) {
+      .Some(v) => v,
+      .None => return,
+    }
+    let raw_view: [u8] = rx.view_of()
+    let head: str = decode_utf8_lossy(raw_view[0..end_idx], false)
+    let consumed: u64 = end_idx + 4
+
+    // Preserve any pipelined bytes after consumed
+    let leftover_len: u64 = if rx.len() > consumed { rx.len() - consumed } else { 0 }
+    if leftover_len == 0 {
+      rx.clear()
+    } else {
+      let next_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+      next_rx.push_bytes(raw_view[consumed..rx.len()])
+      rx = move next_rx
+    }
+
+    let first_line: str = match (try head.find("\r\n")) {
+      .Ok(idx) => head[0..idx].clone(),
+      .Err(_) => head.clone(),
+    }
+    let parts: Vec<str> = first_line.split(" ")
+    if parts.len() < 2 {
+      return
+    }
+    let method: str = parts.get_cloned(0) ?? "GET"
+    let target: str = parts.get_cloned(1) ?? "/"
+    let version: str = parts.get_cloned(2) ?? "HTTP/1.1"
+    let keep_alive: bool = check_keep_alive(head, version)
+
+    let reply: HttpReply = route_request(method, target, state)
+
+    tx.clear()
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(reply.status.to_u64())
+    tx.push_str(" ")
+    tx.push_str(reply.reason)
+    tx.push_str("\r\nContent-Type: ")
+    tx.push_str(reply.content_type)
+    tx.push_str("\r\nContent-Length: ")
+    tx.push_u64(reply.body.len())
+    if keep_alive {
+      tx.push_str("\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+      tx.push_str("\r\nConnection: close\r\n\r\n")
+    }
+    if method != "HEAD" {
+      tx.push_bytes(reply.body.view_of())
+    }
+
+    match (try std.sys.Net.send(fd, tx.view_of())) {
+      .Ok(_) => {},
+      .Err(_) => return,
+    }
+    if !keep_alive {
+      return
+    }
+  }
+}
+
+pub fn run_server(
+  host: std.sys.Ipv4Addr,
+  port: u16,
+  num_workers: u64,
+  state: AppState,
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+  let addr: std.sys.SocketAddr = .V4 { ip: host, port: port }
+  let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 512 })?
+  defer std.sys.Net.close_quiet(move listener)
+  let workers_n: u64 = if num_workers == 0 { 64 } else { num_workers }
+  let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(512)
+  scope {
+    let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+    for _ in 0..workers_n {
+      workers.push_linear(fork {
+        loop {
+          match (try ch.recv()) {
+            .Ok(conn) => {
+              serve_connection(conn, state)
+              std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => break,
+          }
+        }
+      })
+    }
+    loop {
+      match (try std.sys.Net.accept(listener)) {
+        .Ok(conn) => {
+          match (ch.send(move conn)) {
+            .Ok(_) => {},
+            .Err(.Full { item }) => {
+              std.sys.Net.close_quiet(move item)
+              break
+            },
+            .Err(.Closed { item }) => {
+              std.sys.Net.close_quiet(move item)
+              break
+            },
+          }
+        },
+        .Err(_) => break,
+      }
+    }
+    std.sync.Channel.close(ch)
+    Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+  }
+  std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+}

@@ -1,0 +1,382 @@
+test "extract_title and get_section" {
+  assert(extract_title("my-doc.md", "# Hello World\nBody") == "Hello World")
+  assert(extract_title("my-doc.md", "## Sub Title\nBody") == "Sub Title")
+  assert(extract_title("my_doc.md", "No heading here") == "my doc")
+  assert(get_section("/k/markets/sample.md", "/k") == "markets")
+  assert(get_section("/k/root.md", "/k") == "root")
+}
+
+test "missing knowledge dir fails before creating index dir" {
+  provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ksearch_miss_")) {
+      .Ok(t) => t,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root: str = tmp.path()
+    let missing: str = join_path(root, "missing")
+    let target: str = join_path(root, "index")
+    match (try build_index(missing, target)) {
+      .Ok(_) => assert(false),
+      .Err(e) => assert(e.message.contains("Knowledge directory not found")),
+    }
+    let exists: bool = match (try std.sys.Fs.exists(target)) {
+      .Ok(v) => v,
+      .Err(_) => true,
+    }
+    assert(!exists)
+  }
+}
+
+test "service search, sections, exclusions, and bm25 ranking" {
+  provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ksearch_svc_")) {
+      .Ok(t) => t,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root: str = tmp.path()
+    let docs: str = join_path(root, "documents")
+    let _ = try std.sys.Fs.make_dir_all(join_path(docs, "markets"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(docs, "research"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(docs, "archive"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(docs, "_private"))
+    let _ = try std.sys.write_text(join_path(docs, "markets/sample.md"), "# Mercato esempio\nUna ricerca sul trasporto ferroviario.\n")
+    let _ = try std.sys.write_text(join_path(docs, "research/sample.md"), "# Ricerca esempio\nTrasporto ferroviario e mobilita.\n")
+    let _ = try std.sys.write_text(join_path(docs, "archive/old.md"), "# Vecchio\narchivesecret\n")
+    let _ = try std.sys.write_text(join_path(docs, "_private/hidden.md"), "# Interno\nhiddensecret\n")
+    let _ = try std.sys.write_text(join_path(docs, "ignored.txt"), "textsecret")
+
+    let idx: SearchIndex = match (try build_index(docs, join_path(root, "nested/index"))) {
+      .Ok(v) => v,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    assert(idx.docs.len() == 2)
+    assert(idx.sections.len() == 2)
+    assert((idx.sections.get_cloned(0) ?? "") == "markets")
+    assert((idx.sections.get_cloned(1) ?? "") == "research")
+
+    let res: SearchResponse = search_index(idx, "ferroviario", "", 20)
+    assert(res.count == 2)
+    let first_hit: SearchHit = match (res.results.get_cloned(0)) {
+      .Some(h) => h,
+      .None => {
+        assert(false)
+        return
+      },
+    }
+    assert(first_hit.score > 0.0)
+    assert(first_hit.snippet.contains("<b class=\"match term0\">ferroviario</b>"))
+
+    let filtered: SearchResponse = search_index(idx, "ferroviario", "markets", 20)
+    assert(filtered.count == 1)
+    let mhit: SearchHit = match (filtered.results.get_cloned(0)) {
+      .Some(h) => h,
+      .None => {
+        assert(false)
+        return
+      },
+    }
+    assert(mhit.title == "Mercato esempio")
+
+    // Multi-term AND and OR
+    let and_hit: SearchResponse = search_index(idx, "ferroviario mobilita", "", 20)
+    assert(and_hit.count == 1)
+    let or_hit: SearchResponse = search_index(idx, "mercato OR mobilita", "", 20)
+    assert(or_hit.count == 2)
+
+    // Exclusions
+    assert(search_index(idx, "archivesecret", "", 20).count == 0)
+    assert(search_index(idx, "hiddensecret", "", 20).count == 0)
+    assert(search_index(idx, "textsecret", "", 20).count == 0)
+  }
+}
+
+test "markdown_index parse_index and extract_description parity" {
+  let sections: Map<str, str> = Map.new()
+  sections.insert("sources", "Sources")
+  sections.insert("markets", "Custom")
+  let text: str = "- [Before](sources/a.md)\n## Custom (2 files)\n- [B](markets/b.md)\n- [C](markets/c.md)\n## Unknown\n- [D](sources/d.md)"
+  let parsed: Map<str, Vec<str>> = parse_markdown_index(text, sections)
+  let srcs: Vec<str> = parsed.lookup("sources") ?? []
+  let mkts: Vec<str> = parsed.lookup("markets") ?? []
+  assert(srcs.len() == 2)
+  assert((srcs.get_cloned(0) ?? "") == "sources/a.md")
+  assert((srcs.get_cloned(1) ?? "") == "sources/d.md")
+  assert(mkts.len() == 2)
+  assert((mkts.get_cloned(0) ?? "") == "markets/b.md")
+  assert((mkts.get_cloned(1) ?? "") == "markets/c.md")
+
+  let long_x: str = ""
+  for _ in 0..100u64 {
+    long_x.push("x")
+  }
+  let desc1: str = extract_description("---\ntitle: hidden\n---\n# Heading\n> excluded\n---\n\n${long_x}", 80)
+  assert(desc1.len() == 80)
+  assert(extract_description("---\ntitle: historical unclosed", 80) == "title: historical unclosed")
+  assert(extract_description("# Heading", 80) == "")
+}
+
+test "graph build_bundle, rules, and render_html script escaping" {
+  provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ksearch_graph_")) {
+      .Ok(t) => t,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let k: str = join_path(tmp.path(), "knowledge")
+    let _ = try std.sys.Fs.make_dir_all(join_path(k, "markets"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(k, "competitors"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(k, "sources"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(k, "failures"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(k, "decisions"))
+
+    let _ = try std.sys.write_text(
+      join_path(k, "markets/acqua.md"),
+      "---\ntype: \"Market\"\ntitle: \"Acqua\"\ntags: [\"markets\"]\n---\n\n# Acqua\n\nVedi [ACEA](competitors/acea.md) e [vecchio](../sources/c1.md) e [ghost](markets/ghost.md).\n",
+    )
+    let _ = try std.sys.write_text(
+      join_path(k, "competitors/acea.md"),
+      "---\ntype: \"Competitor\"\ntitle: \"ACEA\"\n---\n\n# ACEA\n\nTesto.\n",
+    )
+    let _ = try std.sys.write_text(
+      join_path(k, "sources/c1.md"),
+      "---\ntype: \"Source\"\ntitle: \"C1\"\n---\n\n# C1\n\nLog molto lungo del ciclo.\n",
+    )
+    let _ = try std.sys.write_text(
+      join_path(k, "failures/x.md"),
+      "# Bare Failure\n\nNessun frontmatter.\n",
+    )
+    let _ = try std.sys.write_text(
+      join_path(k, "decisions/d.md"),
+      "---\ntype: \"Decision\"\n---\n\n# D\n\nText with </script> inside.\n",
+    )
+
+    let cfg: GraphConfig = default_graph_config(["markets", "competitors", "sources", "failures", "decisions"], false)
+    let bundle: GraphBundle = build_bundle(k, cfg)
+    assert(bundle.nodes.len() == 5)
+    assert(bundle.edges.len() == 2)
+
+    let found_src_empty: bool = false
+    let found_bare_failure: bool = false
+    for i in 0..bundle.nodes.len() {
+      match (bundle.nodes.get_view(i)) {
+        .Some(n) => {
+          if n.id == "sources/c1.md" {
+            assert(n.body.is_empty())
+            found_src_empty = true
+          }
+          if n.id == "failures/x.md" {
+            assert(n.kind == "Failure")
+            assert(n.title == "Bare Failure")
+            found_bare_failure = true
+          }
+        },
+        .None => {},
+      }
+    }
+    assert(found_src_empty)
+    assert(found_bare_failure)
+
+    let cfg_inc: GraphConfig = default_graph_config(["markets", "competitors", "sources", "failures", "decisions"], true)
+    let bundle_inc: GraphBundle = build_bundle(k, cfg_inc)
+    let found_src_body: bool = false
+    for i in 0..bundle_inc.nodes.len() {
+      match (bundle_inc.nodes.get_view(i)) {
+        .Some(n) => {
+          if n.id == "sources/c1.md" && n.body.contains("Log molto lungo") {
+            found_src_body = true
+          }
+        },
+        .None => {},
+      }
+    }
+    assert(found_src_body)
+
+    let palette: Vec<str> = ["#5aa9e6"]
+    let html: str = match (try render_graph_html(bundle, "Test KG", palette.view_of(), "")) {
+      .Ok(h) => h,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    assert(html.contains("cytoscape") && html.contains("marked"))
+    assert(!html.contains("</script> inside"))
+    assert(html.contains("<\\/script> inside"))
+
+    // Empty palette rejected
+    let empty_pal: Vec<str> = []
+    match (try render_graph_html(bundle, "Test KG", empty_pal.view_of(), "")) {
+      .Ok(_) => assert(false),
+      .Err(e) => assert(e.message.contains("palette")),
+    }
+
+    // Missing directory stays missing on scan_markdown
+    let absent: str = join_path(tmp.path(), "absent")
+    let secs_arr: Vec<str> = ["custom"]
+    let empty_scan: Map<str, Vec<str>> = scan_markdown(absent, secs_arr.view_of(), Set.new())
+    assert(empty_scan.len() == 0)
+    let absent_exists: bool = match (try std.sys.Fs.exists(absent)) {
+      .Ok(v) => v,
+      .Err(_) => true,
+    }
+    assert(!absent_exists)
+  }
+}
+
+test "http routing, static safety, and query validation" {
+  provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ksearch_http_")) {
+      .Ok(t) => t,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root: str = tmp.path()
+    let k: str = join_path(root, "k")
+    let app_d: str = join_path(root, "app")
+    let _ = try std.sys.Fs.make_dir_all(join_path(k, "markets"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(app_d, "static"))
+    let _ = try std.sys.Fs.make_dir_all(join_path(app_d, "templates"))
+    let _ = try std.sys.write_text(join_path(k, "markets/a.md"), "# Alpha\nRail transport notes.\n")
+    let _ = try std.sys.write_text(join_path(app_d, "templates/index.html"), "<html>{{ indexed_count }} docs in {{ index_time }}s</html>")
+    let _ = try std.sys.write_text(join_path(app_d, "static/app.js"), "console.log('ok');")
+    let _ = try std.sys.write_text(join_path(app_d, "secret.txt"), "topsecret")
+
+    let idx: SearchIndex = match (try build_index(k, join_path(root, "idx"))) {
+      .Ok(v) => v,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    let state: AppState = build_app_state(move idx, app_d)
+
+    let r_home: HttpReply = route_request("GET", "/", state)
+    assert(r_home.status == 200u16)
+    let home_str: str = decode_utf8_lossy(r_home.body.view_of(), false)
+    assert(home_str.contains("1 docs"))
+
+    let r_js: HttpReply = route_request("GET", "/static/app.js", state)
+    assert(r_js.status == 200u16)
+    assert(r_js.content_type.contains("javascript"))
+
+    // Path traversal blocked
+    assert(route_request("GET", "/static/../secret.txt", state).status == 404u16)
+    assert(route_request("GET", "/static/%2e%2e/secret.txt", state).status == 404u16)
+
+    // Validation
+    assert(route_request("GET", "/api/search", state).status == 422u16)
+    assert(route_request("GET", "/api/search?q=rail&limit=101", state).status == 422u16)
+    assert(route_request("POST", "/api/stats", state).status == 405u16)
+
+    let r_search: HttpReply = route_request("GET", "/api/search?q=rail&section=markets&limit=5", state)
+    assert(r_search.status == 200u16)
+    let s_json: str = decode_utf8_lossy(r_search.body.view_of(), false)
+    assert(s_json.contains("\"count\":1"))
+    assert(s_json.contains("\"title\":\"Alpha\""))
+
+    let r_graph: HttpReply = route_request("GET", "/api/graph", state)
+    assert(r_graph.status == 200u16)
+    let g_json: str = decode_utf8_lossy(r_graph.body.view_of(), false)
+    assert(g_json.contains("markets/a.md"))
+  }
+}
+
+test "http keep-alive live loopback roundtrip" {
+  provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ksearch_tcp_")) {
+      .Ok(t) => t,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root: str = tmp.path()
+    let k: str = join_path(root, "k")
+    let _ = try std.sys.Fs.make_dir_all(join_path(k, "markets"))
+    let _ = try std.sys.write_text(join_path(k, "markets/doc.md"), "# TCP Doc\nFast search over keep-alive.\n")
+    let idx: SearchIndex = match (try build_index(k, join_path(root, "idx"))) {
+      .Ok(v) => v,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    let state: AppState = build_app_state(move idx, root)
+
+    let listener: std.os.Fd = match (try std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })) {
+      .Ok(fd) => fd,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = match (try std.sys.Net.local_port(listener)) {
+      .Ok(p) => p,
+      .Err(_) => {
+        assert(false)
+        return
+      },
+    }
+
+    provide { std.tasks.PoolTasks } {
+      scope {
+        let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+          match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+              serve_connection(conn, state)
+              std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => {},
+          }
+        }
+        let client: std.os.Fd = match (try std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }, .None)) {
+          .Ok(fd) => fd,
+          .Err(_) => {
+            assert(false)
+            std.tasks.Task.join_ok(move srv)
+            return
+          },
+        }
+        defer std.sys.Net.close_quiet(move client)
+
+        // Two requests on the same TCP connection (HTTP/1.1 Keep-Alive)
+        let req1: str = "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let _ = try std.sys.Net.send(client, std.bytes.of_str(req1).view_of())
+        let resp1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+        let _ = try std.sys.Net.recv_upto(client, mut resp1, 4096)
+        let s1: str = decode_utf8_lossy(resp1.view_of(), false)
+        assert(s1.contains("200 OK"))
+        assert(s1.contains("\"indexed_documents\":1"))
+
+        let req2: str = "GET /api/search?q=keep HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        let _ = try std.sys.Net.send(client, std.bytes.of_str(req2).view_of())
+        let resp2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+        let _ = try std.sys.Net.recv_upto(client, mut resp2, 4096)
+        let s2: str = decode_utf8_lossy(resp2.view_of(), false)
+        assert(s2.contains("200 OK"))
+        assert(s2.contains("\"title\":\"TCP Doc\""))
+
+        std.tasks.Task.join_ok(move srv)
+      }
+    }
+  }
+}

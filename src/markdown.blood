@@ -1,0 +1,404 @@
+pub struct DocRecord {
+  pub path: str,
+  pub title: str,
+  pub content: str,
+  pub section: str,
+  pub filename: str,
+}
+
+pub struct WalkError {
+  pub message: str,
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+  if b >= 65u8 && b <= 90u8 {
+    b + 32u8
+  } else {
+    b
+  }
+}
+
+pub fn to_lower_utf8(s: str) -> str {
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+  let i: u64 = 0
+  let n: u64 = s.len()
+  while i < n {
+    let b: u8 = s.byte(i)
+    if b < 0x80u8 {
+      out.push_byte(ascii_lower_byte(b))
+      i += 1
+    } else if b == 0xC3u8 && i + 1 < n {
+      let b1: u8 = s.byte(i + 1)
+      // Latin-1 uppercase À..Ö (0x80..0x96) and Ø..Þ (0x98..0x9E) -> +0x20
+      if (b1 >= 0x80u8 && b1 <= 0x96u8) || (b1 >= 0x98u8 && b1 <= 0x9Eu8) {
+        out.push_byte(0xC3u8)
+        out.push_byte(b1 + 0x20u8)
+      } else {
+        out.push_byte(b)
+        out.push_byte(b1)
+      }
+      i += 2
+    } else {
+      out.push_byte(b)
+      i += 1
+    }
+  }
+  match (try out.to_str()) {
+    .Ok(v) => v,
+    .Err(_) => s.clone(),
+  }
+}
+
+pub fn strip_trailing_slash(p: str) -> str {
+  let end: u64 = p.len()
+  while end > 1 && p.byte(end - 1) == 47u8 {
+    end -= 1
+  }
+  p[0..end].clone()
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+  if dir.is_empty() {
+    return name.clone()
+  }
+  if dir.byte(dir.len() - 1) == 47u8 {
+    "${dir}${name}"
+  } else {
+    "${dir}/${name}"
+  }
+}
+
+pub fn get_section(fpath: str, knowledge_dir: str) -> str {
+  let base: str = strip_trailing_slash(knowledge_dir)
+  let rel: str = if fpath.starts_with(base) && fpath.len() > base.len() && fpath.byte(base.len()) == 47u8 {
+    fpath[base.len() + 1..fpath.len()].clone()
+  } else {
+    fpath.clone()
+  }
+  match (try rel.find("/")) {
+    .Ok(idx) => rel[0..idx].clone(),
+    .Err(_) => "root",
+  }
+}
+
+pub fn extract_title(fname: str, content: str) -> str {
+  let stem: str = if fname.ends_with(".md") && fname.len() >= 3 {
+    fname[0..fname.len() - 3].clone()
+  } else {
+    fname.clone()
+  }
+  let no_dash: str = stem.replace("-", " ")
+  let default_title: str = no_dash.replace("_", " ")
+  let title: str = default_title.clone()
+  let lines: Vec<str> = content.lines()
+  let max_lines: u64 = if lines.len() < 20 { lines.len() } else { 20 }
+  for i in 0..max_lines {
+    let line: str = lines.get_cloned(i) ?? ""
+    if line.starts_with("# ") {
+      return line[2..line.len()].trim()
+    }
+    if line.starts_with("## ") && title == no_dash {
+      title = line[3..line.len()].trim()
+    }
+  }
+  title
+}
+
+pub fn decode_utf8_lossy(raw: [u8], replace_invalid: bool) -> str {
+  match (try std.text.from_utf8_slice(raw)) {
+    .Ok(s) => return s,
+    .Err(_) => {},
+  }
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+  let i: u64 = 0
+  let n: u64 = raw.len()
+  while i < n {
+    let b0: u8 = raw[i]
+    if b0 < 0x80u8 {
+      out.push_byte(b0)
+      i += 1
+    } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1 < n {
+      let b1: u8 = raw[i + 1]
+      if (b1 & 0xC0u8) == 0x80u8 {
+        out.push_byte(b0)
+        out.push_byte(b1)
+        i += 2
+      } else {
+        if replace_invalid {
+          out.push_str("\u{FFFD}")
+        }
+        i += 1
+      }
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && i + 2 < n {
+      let b1: u8 = raw[i + 1]
+      let b2: u8 = raw[i + 2]
+      let ok1: bool = if b0 == 0xE0u8 { b1 >= 0xA0u8 && b1 <= 0xBFu8 } else if b0 == 0xEDu8 { b1 >= 0x80u8 && b1 <= 0x9Fu8 } else { (b1 & 0xC0u8) == 0x80u8 }
+      if ok1 && (b2 & 0xC0u8) == 0x80u8 {
+        out.push_byte(b0)
+        out.push_byte(b1)
+        out.push_byte(b2)
+        i += 3
+      } else {
+        if replace_invalid {
+          out.push_str("\u{FFFD}")
+        }
+        i += 1
+      }
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && i + 3 < n {
+      let b1: u8 = raw[i + 1]
+      let b2: u8 = raw[i + 2]
+      let b3: u8 = raw[i + 3]
+      let ok1: bool = if b0 == 0xF0u8 { b1 >= 0x90u8 && b1 <= 0xBFu8 } else if b0 == 0xF4u8 { b1 >= 0x80u8 && b1 <= 0x8Fu8 } else { (b1 & 0xC0u8) == 0x80u8 }
+      if ok1 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+        out.push_byte(b0)
+        out.push_byte(b1)
+        out.push_byte(b2)
+        out.push_byte(b3)
+        i += 4
+      } else {
+        if replace_invalid {
+          out.push_str("\u{FFFD}")
+        }
+        i += 1
+      }
+    } else {
+      if replace_invalid {
+        out.push_str("\u{FFFD}")
+      }
+      i += 1
+    }
+  }
+  match (try out.to_str()) {
+    .Ok(s) => s,
+    .Err(_) => "",
+  }
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+  if s.len() <= max_chars {
+    return s.clone()
+  }
+  let count: u64 = 0
+  let pos: u64 = 0
+  let n: u64 = s.len()
+  while pos < n && count < max_chars {
+    let b: u8 = s.byte(pos)
+    let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+    if pos + step > n {
+      break
+    }
+    pos += step
+    count += 1
+  }
+  s[0..pos].clone()
+}
+
+pub fn walk_knowledge_dir(knowledge_dir: str) -> Vec<DocRecord> needs { std.sys.Fs } fails { WalkError } {
+  let st: std.sys.Stat = match (try std.sys.Fs.stat(knowledge_dir)) {
+    .Ok(v) => v,
+    .Err(_) => fail WalkError { message: "Knowledge directory not found: ${knowledge_dir}" },
+  }
+  if st.kind != .Dir {
+    fail WalkError { message: "Knowledge directory not found: ${knowledge_dir}" }
+  }
+  let docs: Vec<DocRecord> = []
+  let base: str = strip_trailing_slash(knowledge_dir)
+  let stack: Vec<str> = [base.clone()]
+  while !stack.is_empty() {
+    let dir: str = match (try stack.pop()) {
+      .Ok(d) => d,
+      .Err(_) => break,
+    }
+    let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(dir)) {
+      .Ok(es) => es,
+      .Err(_) => continue,
+    }
+    for i in 0..entries.len() {
+      let ent: std.sys.DirEntry = match (entries.get_cloned(i)) {
+        .Some(e) => e,
+        .None => continue,
+      }
+      let full: str = join_path(dir, ent.name)
+      if ent.kind == .Dir {
+        if !ent.name.starts_with("_") && ent.name != "archive" {
+          stack.push(move full)
+        }
+      } else if ent.kind == .File {
+        if !ent.name.ends_with(".md") {
+          continue
+        }
+        let raw: Vec<u8> = match (try std.sys.Fs.read(full)) {
+          .Ok(bytes) => bytes,
+          .Err(_) => continue,
+        }
+        let content_full: str = decode_utf8_lossy(raw.view_of(), false)
+        let title: str = extract_title(ent.name, content_full)
+        let content: str = truncate_chars(content_full, 50000)
+        let section: str = get_section(full, base)
+        docs.push(DocRecord {
+          path: move full,
+          title: move title,
+          content: move content,
+          section: move section,
+          filename: ent.name,
+        })
+      }
+    }
+  }
+  docs
+}
+
+/// Read Markdown without creating directories or operational data.
+/// Scan markdown documents under the knowledge directory.
+pub fn scan_markdown(
+  directory: str,
+  sections: [str],
+  skip_files: Set<str>,
+) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+  let found: Map<str, Vec<str>> = Map.new()
+  let base: str = strip_trailing_slash(directory)
+  for i in 0..sections.len() {
+    let sec: str = sections[i].clone()
+    let folder: str = join_path(base, sec)
+    let st: std.sys.Stat = match (try std.sys.Fs.stat(folder)) {
+      .Ok(v) => v,
+      .Err(_) => continue,
+    }
+    if st.kind != .Dir {
+      continue
+    }
+    let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(folder)) {
+      .Ok(es) => es,
+      .Err(_) => continue,
+    }
+    let names: Vec<str> = []
+    for j in 0..entries.len() {
+      let ent: std.sys.DirEntry = match (entries.get_cloned(j)) {
+        .Some(e) => e,
+        .None => continue,
+      }
+      if ent.kind == .File && ent.name.ends_with(".md") && !skip_files.contains(ent.name) {
+        names.push(ent.name)
+      }
+    }
+    names.sort()
+    let refs: Vec<str> = Vec.with_capacity(names.len())
+    for j in 0..names.len() {
+      let name: str = names.get_cloned(j) ?? ""
+      refs.push("${sec}/${name}")
+    }
+    found.insert(move sec, move refs)
+  }
+  found
+}
+
+fn is_word_byte(b: u8) -> bool {
+  (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Parse markdown section index files.
+pub fn parse_markdown_index(index_text: str, sections: Map<str, str>) -> Map<str, Vec<str>> {
+  let indexed: Map<str, Vec<str>> = Map.new()
+  let current_section: Option<str> = .None
+  let lines: Vec<str> = index_text.lines()
+  let sec_keys: [str] = sections.keys_view()
+  for i in 0..lines.len() {
+    let line: str = lines.get_cloned(i) ?? ""
+    if line.starts_with("##") {
+      let p: u64 = 2
+      while p < line.len() && (line.byte(p) == 32u8 || line.byte(p) == 9u8) {
+        p += 1
+      }
+      if p > 2 && p < line.len() && is_word_byte(line.byte(p)) {
+        let start: u64 = p
+        while p < line.len() && is_word_byte(line.byte(p)) {
+          p += 1
+        }
+        let sec_name: str = to_lower_utf8(line[start..p].clone())
+        let matched: Option<str> = .None
+        for k in 0..sec_keys.len() {
+          let subdir: str = sec_keys[k].clone()
+          let display: str = match (sections.lookup(subdir)) {
+            .Some(d) => d,
+            .None => "",
+          }
+          if to_lower_utf8(display) == sec_name {
+            matched = .Some(subdir.clone())
+            if !indexed.contains(subdir) {
+              let empty: Vec<str> = []
+              indexed.insert(move subdir, move empty)
+            }
+            break
+          }
+        }
+        current_section = move matched
+        continue
+      }
+    }
+    if line.starts_with("- ") {
+      // Find first ([^)]+\.md)
+      let pos: u64 = 2
+      while pos < line.len() {
+        match (try line.find_from("(", pos)) {
+          .Ok(open_idx) => {
+            match (try line.find_from(")", open_idx + 1)) {
+              .Ok(close_idx) => {
+                let candidate: str = line[open_idx + 1..close_idx].clone()
+                if candidate.ends_with(".md") && !candidate.is_empty() {
+                  let ref_subdir: str = match (try candidate.find("/")) {
+                    .Ok(sl) => candidate[0..sl].clone(),
+                    .Err(_) => candidate.clone(),
+                  }
+                  let target_sec: str = match (current_section) {
+                    .Some(cs) => cs.clone(),
+                    .None => ref_subdir,
+                  }
+                  if sections.contains(target_sec) {
+                    let list: Vec<str> = match (indexed.remove(target_sec)) {
+                      .Some(existing) => existing,
+                      .None => [],
+                    }
+                    list.push(move candidate)
+                    indexed.insert(move target_sec, move list)
+                  }
+                  break
+                }
+                pos = close_idx + 1
+              },
+              .Err(_) => break,
+            }
+          },
+          .Err(_) => break,
+        }
+      }
+    }
+  }
+  indexed
+}
+
+/// Extract a short description from markdown body text.
+pub fn extract_description(text: str, limit: u64) -> str {
+  let body: str = if text.starts_with("---\n") {
+    match (try text.find_from("\n---", 4)) {
+      .Ok(end_idx) => {
+        let after: u64 = end_idx + 4
+        let p: u64 = after
+        while p < text.len() && text.byte(p) == 10u8 {
+          p += 1
+        }
+        text[p..text.len()].clone()
+      },
+      .Err(_) => text.clone(),
+    }
+  } else {
+    text.clone()
+  }
+  let lines: Vec<str> = body.lines()
+  for i in 0..lines.len() {
+    let line: str = (lines.get_cloned(i) ?? "").trim()
+    if !line.is_empty() && !line.starts_with("#") && !line.starts_with(">") && !line.starts_with("---") {
+      return truncate_chars(line, limit)
+    }
+  }
+  ""
+}

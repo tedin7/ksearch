@@ -1,0 +1,524 @@
+@derive(Copy, std.Eq)
+pub struct Posting {
+  pub doc_id: u32,
+  pub tf: u32,
+}
+
+pub struct DocEntry {
+  pub path: str,
+  pub path_lower: str,
+  pub title: str,
+  pub filename: str,
+  pub section: str,
+  pub content: str,
+  pub title_len: u32,
+  pub content_len: u32,
+}
+
+pub struct SearchIndex {
+  pub docs: Vec<DocEntry>,
+  pub sections: Vec<str>,
+  pub title_postings: Map<str, Vec<Posting>>,
+  pub content_postings: Map<str, Vec<Posting>>,
+  pub avg_title_len: f64,
+  pub avg_content_len: f64,
+  pub build_time_sec: f64,
+  pub knowledge_dir: str,
+}
+
+@derive(std.Json)
+pub struct SearchHit {
+  pub path: str,
+  pub title: str,
+  pub filename: str,
+  pub section: str,
+  pub snippet: str,
+  pub score: f64,
+}
+
+@derive(std.Json)
+pub struct SearchResponse {
+  pub query: str,
+  pub results: Vec<SearchHit>,
+  pub count: u64,
+}
+
+pub struct TokenSpan {
+  pub start: u64,
+  pub end: u64,
+  pub lower: str,
+}
+
+fn is_ascii_tok_byte(b: u8) -> bool {
+  (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_tok_start_or_cont(s: str, pos: u64) -> (bool, u64) {
+  let n: u64 = s.len()
+  if pos >= n {
+    return (false, 0)
+  }
+  let b: u8 = s.byte(pos)
+  if b < 0x80u8 {
+    return (is_ascii_tok_byte(b), 1)
+  }
+  // Treat multi-byte UTF-8 letters (e.g. accented Latin characters) as token characters,
+  // excluding common UTF-8 punctuation like em-dash (E2 80 94), curly quotes, middot, etc.
+  let step: u64 = if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+  if pos + step > n {
+    return (false, 1)
+  }
+  if b == 0xC2u8 || b == 0xE2u8 || b == 0xF0u8 {
+    // 0xC2: NBSP, middot, symbols; 0xE2: general punctuation/arrows/box; 0xF0: emoji
+    return (false, step)
+  }
+  (true, step)
+}
+
+pub fn tokenize_spans(text: str) -> Vec<TokenSpan> {
+  let out: Vec<TokenSpan> = []
+  let i: u64 = 0
+  let n: u64 = text.len()
+  while i < n {
+    let (ok, step): (bool, u64) = is_tok_start_or_cont(text, i)
+    if !ok {
+      i += if step > 0 { step } else { 1 }
+      continue
+    }
+    let start: u64 = i
+    i += step
+    while i < n {
+      let (ok2, step2): (bool, u64) = is_tok_start_or_cont(text, i)
+      if !ok2 {
+        break
+      }
+      i += step2
+    }
+    let tok: str = to_lower_utf8(text[start..i].clone())
+    out.push(TokenSpan { start: start, end: i, lower: move tok })
+  }
+  out
+}
+
+pub fn tokenize(text: str) -> Vec<str> {
+  let spans: Vec<TokenSpan> = tokenize_spans(text)
+  let out: Vec<str> = Vec.with_capacity(spans.len())
+  for i in 0..spans.len() {
+    match (spans.get_cloned(i)) {
+      .Some(sp) => out.push(sp.lower),
+      .None => {},
+    }
+  }
+  out
+}
+
+fn add_doc_postings(
+  text: str,
+  doc_id: u32,
+  mut postings: Map<str, Vec<Posting>>,
+) -> u32 {
+  let freqs: Map<str, u32> = Map.new()
+  let total: u32 = 0u32
+  let i: u64 = 0
+  let n: u64 = text.len()
+  while i < n {
+    let (ok, step): (bool, u64) = is_tok_start_or_cont(text, i)
+    if !ok {
+      i += if step > 0 { step } else { 1 }
+      continue
+    }
+    let start: u64 = i
+    i += step
+    while i < n {
+      let (ok2, step2): (bool, u64) = is_tok_start_or_cont(text, i)
+      if !ok2 {
+        break
+      }
+      i += step2
+    }
+    let tok: str = to_lower_utf8(text[start..i].clone())
+    let prev: u32 = freqs.lookup(tok) ?? 0u32
+    freqs.insert(move tok, prev + 1u32)
+    total += 1u32
+  }
+  let keys: [str] = freqs.keys_view()
+  for k in 0..keys.len() {
+    let term: str = keys[k].clone()
+    let tf: u32 = freqs.lookup(term) ?? 0u32
+    if tf > 0u32 {
+      let list: Vec<Posting> = match (postings.remove(term)) {
+        .Some(v) => v,
+        .None => [],
+      }
+      list.push(Posting { doc_id: doc_id, tf: tf })
+      postings.insert(move term, move list)
+    }
+  }
+  total
+}
+
+pub fn build_index(knowledge_dir: str, index_dir: str) -> SearchIndex needs { std.sys.Fs, std.sys.Clock } fails { WalkError } {
+  let t0: u64 = std.sys.Clock.now()
+  let raw_docs: Vec<DocRecord> = walk_knowledge_dir(knowledge_dir)?
+  if !index_dir.is_empty() {
+    match (try std.sys.Fs.make_dir_all(index_dir)) {
+      .Ok(_) => {},
+      .Err(_) => {},
+    }
+  }
+  let docs: Vec<DocEntry> = Vec.with_capacity(raw_docs.len())
+  let title_postings: Map<str, Vec<Posting>> = Map.new()
+  let content_postings: Map<str, Vec<Posting>> = Map.new()
+  let sec_set: Set<str> = Set.new()
+  let sum_title: u64 = 0
+  let sum_content: u64 = 0
+
+  for i in 0..raw_docs.len() {
+    let rec: DocRecord = match (raw_docs.get_cloned(i)) {
+      .Some(r) => r,
+      .None => continue,
+    }
+    let doc_id: u32 = docs.len().to_u32()
+    let tlen: u32 = add_doc_postings(rec.title, doc_id, mut title_postings)
+    let clen: u32 = add_doc_postings(rec.content, doc_id, mut content_postings)
+    sum_title += tlen.to_u64()
+    sum_content += clen.to_u64()
+    let _ = sec_set.insert(rec.section.clone())
+    let path_lower: str = to_lower_utf8(rec.path)
+    docs.push(DocEntry {
+      path: rec.path,
+      path_lower: move path_lower,
+      title: rec.title,
+      filename: rec.filename,
+      section: rec.section,
+      content: rec.content,
+      title_len: tlen,
+      content_len: clen,
+    })
+  }
+
+  let sections: Vec<str> = []
+  let items: [str] = sec_set.items_view()
+  for i in 0..items.len() {
+    sections.push(items[i].clone())
+  }
+  sections.sort()
+
+  let n_docs: f64 = if docs.is_empty() { 1.0 } else { docs.len().to_f64() }
+  let avg_title: f64 = if sum_title == 0 { 1.0 } else { sum_title.to_f64() / n_docs }
+  let avg_content: f64 = if sum_content == 0 { 1.0 } else { sum_content.to_f64() / n_docs }
+
+  let t1: u64 = std.sys.Clock.now()
+  let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0 }
+  let build_time_sec: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+  SearchIndex {
+    docs: move docs,
+    sections: move sections,
+    title_postings: move title_postings,
+    content_postings: move content_postings,
+    avg_title_len: avg_title,
+    avg_content_len: avg_content,
+    build_time_sec: build_time_sec,
+    knowledge_dir: knowledge_dir.clone(),
+  }
+}
+
+@derive(Copy)
+struct ScoreAcc {
+  score: f64,
+  matched_terms: u32,
+}
+
+@derive(Copy)
+struct RankedDoc {
+  doc_id: u32,
+  score: f64,
+}
+
+fn bm25_idf(df: u64, n_docs: f64) -> f64 {
+  let df_f: f64 = df.to_f64()
+  let ratio: f64 = (n_docs - df_f + 0.5) / (df_f + 0.5)
+  std.f64.ln(1.0 + if ratio > 0.0 { ratio } else { 0.0 }) + 0.5
+}
+
+fn bm25_tf(tf: u32, dl: u32, avg_dl: f64) -> f64 {
+  let k1: f64 = 1.2
+  let b: f64 = 0.75
+  let tf_f: f64 = tf.to_f64()
+  let dl_f: f64 = dl.to_f64()
+  let denom: f64 = tf_f + k1 * (1.0 - b + b * (dl_f / avg_dl))
+  if denom <= 0.0 {
+    0.0
+  } else {
+    (tf_f * (k1 + 1.0)) / denom
+  }
+}
+
+fn push_html_escaped(mut out: std.bytes.Bytes, s: str) {
+  let n: u64 = s.len()
+  for i in 0..n {
+    let b: u8 = s.byte(i)
+    if b == 38u8 {
+      out.push_str("&amp;")
+    } else if b == 60u8 {
+      out.push_str("&lt;")
+    } else if b == 62u8 {
+      out.push_str("&gt;")
+    } else {
+      out.push_byte(b)
+    }
+  }
+}
+
+pub fn make_snippet(content: str, query_terms: [str]) -> str {
+  if content.is_empty() {
+    return ""
+  }
+  let term_set: Set<str> = Set.new()
+  for i in 0..query_terms.len() {
+    let _ = term_set.insert(query_terms[i].clone())
+  }
+
+  // Pass 1: stream tokens and stop immediately at the first match (zero Vec allocation)
+  let first_idx: Option<u64> = .None
+  let pos: u64 = 0
+  let n: u64 = content.len()
+  while pos < n {
+    let (ok, step): (bool, u64) = is_tok_start_or_cont(content, pos)
+    if !ok {
+      pos += if step > 0 { step } else { 1 }
+      continue
+    }
+    let start: u64 = pos
+    pos += step
+    while pos < n {
+      let (ok2, step2): (bool, u64) = is_tok_start_or_cont(content, pos)
+      if !ok2 {
+        break
+      }
+      pos += step2
+    }
+    let tok: str = to_lower_utf8(content[start..pos].clone())
+    if term_set.contains(tok) {
+      first_idx = .Some(start)
+      break
+    }
+  }
+
+  let match_start: u64 = match (first_idx) {
+    .Some(p) => p,
+    .None => return truncate_chars(content, 200),
+  }
+  let raw_win_start: u64 = if match_start > 50 { match_start - 50 } else { 0 }
+  let win_start: u64 = content.floor_char_boundary(raw_win_start)
+  let raw_win_end: u64 = if win_start + 220 < n { win_start + 220 } else { n }
+  let win_end: u64 = content.floor_char_boundary(raw_win_end)
+
+  // Pass 2: scan ONLY [win_start..win_end] (~220 bytes)
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280)
+  if win_start > 0 {
+    out.push_str("...")
+  }
+  let cursor: u64 = win_start
+  let p2: u64 = win_start
+  while p2 < win_end {
+    let (ok, step): (bool, u64) = is_tok_start_or_cont(content, p2)
+    if !ok {
+      p2 += if step > 0 { step } else { 1 }
+      continue
+    }
+    let start: u64 = p2
+    p2 += step
+    while p2 < win_end {
+      let (ok2, step2): (bool, u64) = is_tok_start_or_cont(content, p2)
+      if !ok2 {
+        break
+      }
+      p2 += step2
+    }
+    let tok: str = to_lower_utf8(content[start..p2].clone())
+    if term_set.contains(tok) {
+      if start > cursor {
+        push_html_escaped(mut out, content[cursor..start].clone())
+      }
+      out.push_str("<b class=\"match term0\">")
+      push_html_escaped(mut out, content[start..p2].clone())
+      out.push_str("</b>")
+      cursor = p2
+    }
+  }
+  if cursor < win_end {
+    push_html_escaped(mut out, content[cursor..win_end].clone())
+  }
+  if win_end < n {
+    out.push_str("...")
+  }
+  match (try out.to_str()) {
+    .Ok(s) => s,
+    .Err(_) => truncate_chars(content, 200),
+  }
+}
+
+fn parse_query_terms(q: str) -> (Vec<str>, bool) {
+  // Detect explicit uppercase " OR " for union mode; default is AND (matching Whoosh).
+  let is_or: bool = q.contains(" OR ")
+  let raw_tokens: Vec<str> = tokenize(q)
+  let seen: Set<str> = Set.new()
+  let terms: Vec<str> = []
+  for i in 0..raw_tokens.len() {
+    let tok: str = raw_tokens.get_cloned(i) ?? ""
+    if tok.is_empty() {
+      continue
+    }
+    if is_or && tok == "or" {
+      continue
+    }
+    if tok == "and" && q.contains(" AND ") {
+      continue
+    }
+    if seen.insert(tok.clone()) {
+      terms.push(move tok)
+    }
+  }
+  (move terms, is_or)
+}
+
+pub fn search_index(
+  idx: SearchIndex,
+  query: str,
+  section: str,
+  limit_in: u64,
+) -> SearchResponse {
+  let limit: u64 = if limit_in == 0 { 20 } else if limit_in > 100 { 100 } else { limit_in }
+  let (terms, is_or): (Vec<str>, bool) = parse_query_terms(query)
+  if terms.is_empty() || idx.docs.is_empty() {
+    return SearchResponse { query: query.clone(), results: [], count: 0 }
+  }
+
+  let has_section: bool = !section.is_empty() && section != "all"
+  let section_lower: str = if has_section { to_lower_utf8(section) } else { "" }
+  let n_docs: f64 = idx.docs.len().to_f64()
+  let scores: Map<u32, ScoreAcc> = Map.new()
+
+  for ti in 0..terms.len() {
+    let term: str = terms.get_cloned(ti) ?? ""
+    // Track which docs matched THIS term across searched fields (so matched_terms increments at most once per term)
+    let term_docs: Map<u32, f64> = Map.new()
+
+    if !has_section {
+      match (idx.title_postings.get_view(term)) {
+        .Some(plist) => {
+          let idf: f64 = bm25_idf(plist.len(), n_docs) * 2.0
+          for j in 0..plist.len() {
+            match (plist.get_cloned(j)) {
+              .Some(p) => {
+                let dl: u32 = match (idx.docs.get_view(p.doc_id.to_u64())) {
+                  .Some(d) => d.title_len,
+                  .None => 1u32,
+                }
+                let contrib: f64 = idf * bm25_tf(p.tf, dl, idx.avg_title_len)
+                let prev: f64 = term_docs.lookup(p.doc_id) ?? 0.0
+                term_docs.insert(p.doc_id, prev + contrib)
+              },
+              .None => {},
+            }
+          }
+        },
+        .None => {},
+      }
+    }
+
+    match (idx.content_postings.get_view(term)) {
+      .Some(plist) => {
+        let idf: f64 = bm25_idf(plist.len(), n_docs)
+        for j in 0..plist.len() {
+          match (plist.get_cloned(j)) {
+            .Some(p) => {
+              let dl: u32 = match (idx.docs.get_view(p.doc_id.to_u64())) {
+                .Some(d) => d.content_len,
+                .None => 1u32,
+              }
+              let contrib: f64 = idf * bm25_tf(p.tf, dl, idx.avg_content_len)
+              let prev: f64 = term_docs.lookup(p.doc_id) ?? 0.0
+              term_docs.insert(p.doc_id, prev + contrib)
+            },
+            .None => {},
+          }
+        }
+      },
+      .None => {},
+    }
+
+    let doc_ids: [u32] = term_docs.keys_view()
+    for k in 0..doc_ids.len() {
+      let did: u32 = doc_ids[k]
+      let add: f64 = term_docs.lookup(did) ?? 0.0
+      let prev: ScoreAcc = scores.lookup(did) ?? ScoreAcc { score: 0.0, matched_terms: 0u32 }
+      scores.insert(did, ScoreAcc {
+        score: prev.score + add,
+        matched_terms: prev.matched_terms + 1u32,
+      })
+    }
+  }
+
+  let required_terms: u32 = if is_or { 1u32 } else { terms.len().to_u32() }
+  let ranked: Vec<RankedDoc> = []
+  let all_ids: [u32] = scores.keys_view()
+  for i in 0..all_ids.len() {
+    let did: u32 = all_ids[i]
+    let acc: ScoreAcc = scores.lookup(did) ?? ScoreAcc { score: 0.0, matched_terms: 0u32 }
+    if acc.matched_terms < required_terms {
+      continue
+    }
+    if has_section {
+      let path_ok: bool = match (idx.docs.get_view(did.to_u64())) {
+        .Some(d) => d.path_lower.contains(section_lower),
+        .None => false,
+      }
+      if !path_ok {
+        continue
+      }
+    }
+    ranked.push(RankedDoc { doc_id: did, score: acc.score })
+  }
+
+  ranked.sort_by { a, b =>
+    if a.score > b.score {
+      .Less
+    } else if a.score < b.score {
+      .Greater
+    } else if a.doc_id < b.doc_id {
+      .Less
+    } else if a.doc_id > b.doc_id {
+      .Greater
+    } else {
+      .Equal
+    }
+  }
+
+  let out_len: u64 = if ranked.len() < limit { ranked.len() } else { limit }
+  let results: Vec<SearchHit> = Vec.with_capacity(out_len)
+  let terms_slice: [str] = terms.view_of()
+  for i in 0..out_len {
+    let item: RankedDoc = match (ranked.get_cloned(i)) {
+      .Some(r) => r,
+      .None => continue,
+    }
+    match (idx.docs.get_view(item.doc_id.to_u64())) {
+      .Some(d) => {
+        let snippet: str = make_snippet(d.content, terms_slice)
+        results.push(SearchHit {
+          path: d.path.clone(),
+          title: d.title.clone(),
+          filename: d.filename.clone(),
+          section: d.section.clone(),
+          snippet: move snippet,
+          score: item.score,
+        })
+      },
+      .None => {},
+    }
+  }
+  let count: u64 = results.len()
+  SearchResponse { query: query.clone(), results: move results, count: count }
+}

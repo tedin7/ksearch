@@ -1,0 +1,527 @@
+pub struct GraphError {
+  pub message: str,
+}
+
+pub struct GraphNode {
+  pub id: str,
+  pub kind: str,
+  pub title: str,
+  pub description: str,
+  pub tags: Vec<str>,
+  pub timestamp: str,
+  pub resource: str,
+  pub body: str,
+}
+
+pub struct GraphEdge {
+  pub source: str,
+  pub target: str,
+}
+
+pub struct GraphBundle {
+  pub nodes: Vec<GraphNode>,
+  pub edges: Vec<GraphEdge>,
+}
+
+pub struct GraphConfig {
+  pub sections: Vec<str>,
+  pub type_labels: Map<str, str>,
+  pub skip_files: Set<str>,
+  pub hidden_body_sections: Set<str>,
+  pub include_source_bodies: bool,
+}
+
+pub struct Frontmatter {
+  pub kind: str,
+  pub title: str,
+  pub description: str,
+  pub tags: Vec<str>,
+  pub has_tags: bool,
+  pub timestamp: str,
+  pub resource: str,
+}
+
+fn empty_frontmatter() -> Frontmatter {
+  Frontmatter {
+    kind: "",
+    title: "",
+    description: "",
+    tags: [],
+    has_tags: false,
+    timestamp: "",
+    resource: "",
+  }
+}
+
+fn unquote_yaml(raw: str) -> str {
+  let s: str = raw.trim()
+  if s.len() >= 2 {
+    let first: u8 = s.byte(0)
+    let last: u8 = s.byte(s.len() - 1)
+    if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+      let inner: str = s[1..s.len() - 1].clone()
+      if first == 34u8 {
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+      }
+      return inner.replace("''", "'")
+    }
+  }
+  s
+}
+
+fn parse_inline_yaml_list(val: str) -> Vec<str> {
+  let s: str = val.trim()
+  let out: Vec<str> = []
+  if s.len() < 2 || s.byte(0) != 91u8 || s.byte(s.len() - 1) != 93u8 {
+    return out
+  }
+  let inner: str = s[1..s.len() - 1].trim()
+  if inner.is_empty() {
+    return out
+  }
+  let in_quote: u8 = 0u8
+  let start: u64 = 0
+  let i: u64 = 0
+  let n: u64 = inner.len()
+  while i < n {
+    let b: u8 = inner.byte(i)
+    if in_quote != 0u8 {
+      if b == 92u8 && in_quote == 34u8 && i + 1 < n {
+        i += 2
+        continue
+      }
+      if b == in_quote {
+        in_quote = 0u8
+      }
+    } else {
+      if b == 34u8 || b == 39u8 {
+        in_quote = b
+      } else if b == 44u8 {
+        let item: str = unquote_yaml(inner[start..i].clone())
+        if !item.is_empty() {
+          out.push(move item)
+        }
+        start = i + 1
+      }
+    }
+    i += 1
+  }
+  if start <= n {
+    let item: str = unquote_yaml(inner[start..n].clone())
+    if !item.is_empty() {
+      out.push(move item)
+    }
+  }
+  out
+}
+
+pub fn parse_frontmatter(text: str) -> (Frontmatter, str) {
+  let start_body: u64 = if text.starts_with("---\n") {
+    4
+  } else if text.starts_with("---\r\n") {
+    5
+  } else {
+    return (empty_frontmatter(), text.clone())
+  }
+
+  let end_fm: Option<(u64, u64)> = .None
+  let pos: u64 = start_body
+  let n: u64 = text.len()
+  while pos <= n {
+    let line_end: u64 = match (try text.find_from("\n", pos)) {
+      .Ok(idx) => idx,
+      .Err(_) => n,
+    }
+    let raw_line: str = text[pos..line_end].clone()
+    let trimmed: str = raw_line.trim()
+    if trimmed == "---" && line_end < n {
+      end_fm = .Some((pos, line_end + 1))
+      break
+    }
+    if line_end >= n {
+      break
+    }
+    pos = line_end + 1
+  }
+
+  let (fm_end, body_start): (u64, u64) = match (end_fm) {
+    .Some(pair) => pair,
+    .None => return (empty_frontmatter(), text.clone()),
+  }
+
+  let fm_text: str = text[start_body..fm_end].clone()
+  let body: str = text[body_start..n].clone()
+  let fm: Frontmatter = empty_frontmatter()
+  let lines: Vec<str> = fm_text.lines()
+  let in_tags_list: bool = false
+
+  for i in 0..lines.len() {
+    let line: str = lines.get_cloned(i) ?? ""
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+      continue
+    }
+    if in_tags_list {
+      if trimmed.starts_with("- ") {
+        let item: str = unquote_yaml(trimmed[2..trimmed.len()].clone())
+        if !item.is_empty() {
+          fm.tags.push(move item)
+          fm.has_tags = true
+        }
+        continue
+      } else if line.byte(0) != 32u8 && line.byte(0) != 9u8 {
+        in_tags_list = false
+      }
+    }
+    match (try line.find(":")) {
+      .Ok(colon) => {
+        let key: str = line[0..colon].trim()
+        let val: str = if colon + 1 < line.len() { line[colon + 1..line.len()].trim() } else { "" }
+        if key == "type" {
+          fm.kind = unquote_yaml(val)
+        } else if key == "title" {
+          fm.title = unquote_yaml(val)
+        } else if key == "description" {
+          fm.description = unquote_yaml(val)
+        } else if key == "timestamp" {
+          fm.timestamp = unquote_yaml(val)
+        } else if key == "resource" {
+          fm.resource = unquote_yaml(val)
+        } else if key == "tags" {
+          if val.is_empty() {
+            in_tags_list = true
+          } else if val.starts_with("[") && val.ends_with("]") {
+            fm.tags = parse_inline_yaml_list(val)
+            fm.has_tags = !fm.tags.is_empty()
+          } else {
+            let single: str = unquote_yaml(val)
+            if !single.is_empty() {
+              fm.tags = [move single]
+              fm.has_tags = true
+            }
+          }
+        }
+      },
+      .Err(_) => {},
+    }
+  }
+  (move fm, move body)
+}
+
+fn title_case(s: str) -> str {
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+  let new_word: bool = true
+  for i in 0..s.len() {
+    let b: u8 = s.byte(i)
+    if b == 32u8 || b == 9u8 || b == 45u8 || b == 95u8 {
+      out.push_byte(b)
+      new_word = true
+    } else if new_word && b >= 97u8 && b <= 122u8 {
+      out.push_byte(b - 32u8)
+      new_word = false
+    } else if !new_word && b >= 65u8 && b <= 90u8 {
+      out.push_byte(b + 32u8)
+    } else {
+      out.push_byte(b)
+      new_word = false
+    }
+  }
+  match (try out.to_str()) {
+    .Ok(v) => v,
+    .Err(_) => s.clone(),
+  }
+}
+
+pub fn h1_title(body: str, fallback: str) -> str {
+  let lines: Vec<str> = body.lines()
+  for i in 0..lines.len() {
+    let line: str = lines.get_cloned(i) ?? ""
+    if line.starts_with("#") && line.len() > 1 {
+      let p: u64 = 1
+      while p < line.len() && (line.byte(p) == 32u8 || line.byte(p) == 9u8) {
+        p += 1
+      }
+      if p > 1 && p < line.len() {
+        let t: str = line[p..line.len()].trim()
+        if !t.is_empty() {
+          return t
+        }
+      }
+    }
+  }
+  fallback.clone()
+}
+
+fn extract_crosslinks(body: str, section_set: Set<str>) -> Vec<str> {
+  let targets: Vec<str> = []
+  let pos: u64 = 0
+  let n: u64 = body.len()
+  while pos < n {
+    let open: u64 = match (try body.find_from("](", pos)) {
+      .Ok(idx) => idx,
+      .Err(_) => break,
+    }
+    let start: u64 = open + 2
+    let close: u64 = match (try body.find_from(")", start)) {
+      .Ok(idx) => idx,
+      .Err(_) => break,
+    }
+    pos = close + 1
+    let raw: str = body[start..close].clone()
+    if !raw.ends_with(".md") {
+      continue
+    }
+    let cleaned: str = if raw.starts_with("../") {
+      raw[3..raw.len()].clone()
+    } else if raw.starts_with("./") {
+      raw[2..raw.len()].clone()
+    } else if raw.starts_with("/") {
+      raw[1..raw.len()].clone()
+    } else {
+      raw
+    }
+    match (try cleaned.find("/")) {
+      .Ok(sl) => {
+        let sec: str = cleaned[0..sl].clone()
+        if section_set.contains(sec) && sl + 1 < cleaned.len() {
+          targets.push(move cleaned)
+        }
+      },
+      .Err(_) => {},
+    }
+  }
+  targets
+}
+
+pub fn build_bundle(knowledge_dir: str, cfg: GraphConfig) -> GraphBundle needs { std.sys.Fs } {
+  let sec_slice: [str] = cfg.sections.view_of()
+  let disk: Map<str, Vec<str>> = scan_markdown(knowledge_dir, sec_slice, cfg.skip_files)
+  let base: str = strip_trailing_slash(knowledge_dir)
+  let nodes: Vec<GraphNode> = []
+  let node_ids: Set<str> = Set.new()
+  let raw_bodies: Vec<(str, str)> = []
+  let section_set: Set<str> = Set.new()
+
+  for i in 0..cfg.sections.len() {
+    let subdir: str = cfg.sections.get_cloned(i) ?? ""
+    let _ = section_set.insert(subdir.clone())
+    let refs: Vec<str> = match (disk.lookup(subdir)) {
+      .Some(r) => r,
+      .None => continue,
+    }
+    let keep_body: bool = cfg.include_source_bodies || !cfg.hidden_body_sections.contains(subdir)
+    let fallback_type: str = cfg.type_labels.lookup(subdir) ?? subdir.clone()
+
+    for j in 0..refs.len() {
+      let ref_id: str = refs.get_cloned(j) ?? ""
+      let full_path: str = join_path(base, ref_id)
+      let raw: Vec<u8> = match (try std.sys.Fs.read(full_path)) {
+        .Ok(b) => b,
+        .Err(_) => continue,
+      }
+      let text: str = decode_utf8_lossy(raw.view_of(), true)
+      let (fm, body): (Frontmatter, str) = parse_frontmatter(text)
+      let fname: str = match (try ref_id.find("/")) {
+        .Ok(sl) => ref_id[sl + 1..ref_id.len()].clone(),
+        .Err(_) => ref_id.clone(),
+      }
+      let stem: str = if fname.ends_with(".md") && fname.len() >= 3 {
+        fname[0..fname.len() - 3].clone()
+      } else {
+        fname
+      }
+      let title_fallback: str = title_case(stem.replace("-", " "))
+      let node_type: str = if !fm.kind.is_empty() { fm.kind } else { fallback_type.clone() }
+      let node_title: str = if !fm.title.is_empty() { fm.title } else { h1_title(body, title_fallback) }
+      let node_tags: Vec<str> = if fm.has_tags { fm.tags } else { [subdir.clone()] }
+      let stored_body: str = if keep_body { body.clone() } else { "" }
+
+      let _ = node_ids.insert(ref_id.clone())
+      raw_bodies.push((ref_id.clone(), move body))
+      nodes.push(GraphNode {
+        id: move ref_id,
+        kind: move node_type,
+        title: move node_title,
+        description: fm.description,
+        tags: move node_tags,
+        timestamp: fm.timestamp,
+        resource: fm.resource,
+        body: move stored_body,
+      })
+    }
+  }
+
+  let edges: Vec<GraphEdge> = []
+  let seen: Set<str> = Set.new()
+  for i in 0..raw_bodies.len() {
+    let (src_id, body): (str, str) = match (raw_bodies.get_cloned(i)) {
+      .Some(p) => p,
+      .None => continue,
+    }
+    let targets: Vec<str> = extract_crosslinks(body, section_set)
+    for j in 0..targets.len() {
+      let tgt: str = targets.get_cloned(j) ?? ""
+      if node_ids.contains(tgt) && tgt != src_id {
+        let key: str = "${src_id}\u{0000}${tgt}"
+        if seen.insert(move key) {
+          edges.push(GraphEdge { source: src_id.clone(), target: move tgt })
+        }
+      }
+    }
+  }
+
+  GraphBundle { nodes: move nodes, edges: move edges }
+}
+
+pub fn encode_bundle_json(bundle: GraphBundle) -> str {
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+  out.push_str("{\"nodes\":[")
+  for i in 0..bundle.nodes.len() {
+    if i > 0 {
+      out.push_byte(44u8)
+    }
+    match (bundle.nodes.get_view(i)) {
+      .Some(n) => {
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, n.id)
+        out.push_str(",\"type\":")
+        std.json.push_str(mut out, n.kind)
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, n.title)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, n.description)
+        out.push_str(",\"tags\":[")
+        for t in 0..n.tags.len() {
+          if t > 0 {
+            out.push_byte(44u8)
+          }
+          std.json.push_str(mut out, n.tags.get_cloned(t) ?? "")
+        }
+        out.push_str("],\"timestamp\":")
+        std.json.push_str(mut out, n.timestamp)
+        out.push_str(",\"resource\":")
+        std.json.push_str(mut out, n.resource)
+        out.push_str(",\"body\":")
+        std.json.push_str(mut out, n.body)
+        out.push_byte(125u8)
+      },
+      .None => {},
+    }
+  }
+  out.push_str("],\"edges\":[")
+  for i in 0..bundle.edges.len() {
+    if i > 0 {
+      out.push_byte(44u8)
+    }
+    match (bundle.edges.get_view(i)) {
+      .Some(e) => {
+        out.push_str("{\"source\":")
+        std.json.push_str(mut out, e.source)
+        out.push_str(",\"target\":")
+        std.json.push_str(mut out, e.target)
+        out.push_byte(125u8)
+      },
+      .None => {},
+    }
+  }
+  out.push_str("]}")
+  match (try out.to_str()) {
+    .Ok(s) => s,
+    .Err(_) => "{\"nodes\":[],\"edges\":[]}",
+  }
+}
+
+fn html_escape_attr(s: str) -> str {
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+  for i in 0..s.len() {
+    let b: u8 = s.byte(i)
+    if b == 38u8 {
+      out.push_str("&amp;")
+    } else if b == 60u8 {
+      out.push_str("&lt;")
+    } else if b == 62u8 {
+      out.push_str("&gt;")
+    } else if b == 34u8 {
+      out.push_str("&quot;")
+    } else if b == 39u8 {
+      out.push_str("&#x27;")
+    } else {
+      out.push_byte(b)
+    }
+  }
+  match (try out.to_str()) {
+    .Ok(v) => v,
+    .Err(_) => s.clone(),
+  }
+}
+
+fn encode_str_array_json(items: [str]) -> str {
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+  out.push_byte(91u8)
+  for i in 0..items.len() {
+    if i > 0 {
+      out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, items[i])
+  }
+  out.push_byte(93u8)
+  match (try out.to_str()) {
+    .Ok(v) => v,
+    .Err(_) => "[]",
+  }
+}
+
+pub fn render_graph_html(
+  bundle: GraphBundle,
+  name: str,
+  palette: [str],
+  sanitizer_js: str,
+) -> str fails { GraphError } {
+  if palette.is_empty() {
+    fail GraphError { message: "A nonempty palette is required" }
+  }
+  let data_js: str = encode_bundle_json(bundle).replace("</", "<\\/")
+  let palette_js: str = encode_str_array_json(palette).replace("</", "<\\/")
+  let safe_name: str = html_escape_attr(name)
+
+  let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192 + data_js.len() + sanitizer_js.len())
+  out.push_str("<!DOCTYPE html>\n<html lang=\"it\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")
+  out.push_str(safe_name)
+  out.push_str(" — OKF Knowledge Graph</title>\n<script src=\"https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.2/cytoscape.min.js\"></script>\n<script src=\"https://cdn.jsdelivr.net/npm/marked@13.0.0/marked.min.js\"></script>\n<script>")
+  out.push_str(sanitizer_js)
+  out.push_str("</script>\n<style>\n  :root { --bg:#0f1115; --panel:#1a1d24; --fg:#e6e6e6; --muted:#9aa0aa; --accent:#5aa9e6; }\n  * { box-sizing: border-box; }\n  body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); height:100vh; display:flex; flex-direction:column; }\n  header { padding:8px 12px; background:var(--panel); display:flex; gap:8px; align-items:center; flex-wrap:wrap; border-bottom:1px solid #2a2e37; }\n  header h1 { font-size:15px; margin:0 12px 0 0; }\n  input, select { background:#0f1115; color:var(--fg); border:1px solid #2a2e37; border-radius:5px; padding:5px 8px; font-size:13px; }\n  #main { flex:1; display:flex; min-height:0; }\n  #cy { flex:1; height:100%; }\n  #panel { width:380px; background:var(--panel); overflow:auto; padding:14px; border-left:1px solid #2a2e37; }\n  #panel h2 { font-size:16px; margin-top:0; }\n  #panel .meta { font-size:12px; color:var(--muted); margin-bottom:4px; }\n  #panel .tag { display:inline-block; background:#2a2e37; border-radius:10px; padding:1px 8px; font-size:11px; margin:2px 4px 2px 0; }\n  #panel a { color:var(--accent); cursor:pointer; }\n  #panel .body { margin-top:12px; border-top:1px solid #2a2e37; padding-top:10px; font-size:13px; line-height:1.5; }\n  #panel .body table { border-collapse:collapse; } #panel .body td, #panel .body th { border:1px solid #2a2e37; padding:3px 6px; }\n  #panel .backlinks { margin-top:12px; font-size:12px; }\n  .count { color:var(--muted); font-size:12px; margin-left:auto; }\n</style>\n</head>\n<body>\n<header>\n  <h1>")
+  out.push_str(safe_name)
+  out.push_str("</h1>\n  <input id=\"search\" placeholder=\"cerca title / id / tag…\" size=\"22\">\n  <select id=\"typeFilter\"><option value=\"\">tutti i type</option></select>\n  <select id=\"layout\">\n    <option value=\"cose\">cose</option>\n    <option value=\"concentric\">concentric</option>\n    <option value=\"breadthfirst\">breadthfirst</option>\n    <option value=\"circle\">circle</option>\n    <option value=\"grid\">grid</option>\n  </select>\n  <span class=\"count\" id=\"count\"></span>\n</header>\n<div id=\"main\">\n  <div id=\"cy\"></div>\n  <div id=\"panel\"><em style=\"color:var(--muted)\">Clicca un nodo per i dettagli.</em></div>\n</div>\n<script>\nconst DATA = ")
+  out.push_str(data_js)
+  out.push_str(";\nconst PALETTE = ")
+  out.push_str(palette_js)
+  out.push_str(";\nconst types = [...new Set(DATA.nodes.map(n => n.type))].sort();\nconst colorOf = {}; types.forEach((t,i) => colorOf[t] = PALETTE[i % PALETTE.length]);\n\nconst tf = document.getElementById('typeFilter');\ntypes.forEach(t => { const o = document.createElement('option'); o.value = t; o.textContent = t; tf.appendChild(o); });\n\nconst byId = {};\nDATA.nodes.forEach(n => byId[n.id] = n);\nconst backlinks = {};\nDATA.edges.forEach(e => { (backlinks[e.target] = backlinks[e.target] || []).push(e.source); });\n\nconst elements = [\n  ...DATA.nodes.map(n => ({ data: { id: n.id, label: n.title, type: n.type } })),\n  ...DATA.edges.map(e => ({ data: { source: e.source, target: e.target } })),\n];\n\nconst cy = cytoscape({\n  container: document.getElementById('cy'),\n  elements,\n  style: [\n    { selector: 'node', style: {\n        'background-color': ele => colorOf[ele.data('type')] || '#888',\n        'label': 'data(label)', 'font-size': 7, 'color': '#cfd3da',\n        'text-wrap': 'wrap', 'text-max-width': 90, 'width': 14, 'height': 14 } },\n    { selector: 'edge', style: {\n        'width': 1, 'line-color': '#3a3f4a', 'target-arrow-color': '#3a3f4a',\n        'target-arrow-shape': 'triangle', 'curve-style': 'bezier', 'arrow-scale': 0.6 } },\n    { selector: '.dim', style: { 'opacity': 0.12 } },\n    { selector: ':selected', style: { 'border-width': 3, 'border-color': '#fff' } },\n  ],\n  layout: { name: 'cose', animate: false },\n});\n\ndocument.getElementById('count').textContent = DATA.nodes.length + ' concetti · ' + DATA.edges.length + ' link';\n\nfunction esc(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }\n\nfunction showNode(id) {\n  const n = byId[id]; if (!n) return;\n  const panel = document.getElementById('panel');\n  let h = '<h2>' + esc(n.title) + '</h2>';\n  h += '<div class=\"meta\">type: <b>' + esc(n.type) + '</b> · <code>' + esc(n.id) + '</code></div>';\n  if (n.timestamp) h += '<div class=\"meta\">timestamp: ' + esc(n.timestamp) + '</div>';\n  if (n.description) h += '<div class=\"meta\">' + esc(n.description) + '</div>';\n  if (n.resource) h += '<div class=\"meta\">resource: <a href=\"' + esc(n.resource) + '\" target=\"_blank\" rel=\"noopener\">' + esc(n.resource) + '</a></div>';\n  (n.tags||[]).forEach(t => h += '<span class=\"tag\">' + esc(t) + '</span>');\n  const bl = backlinks[id] || [];\n  if (bl.length) {\n    h += '<div class=\"backlinks\"><b>Cited by (' + bl.length + ')</b><br>';\n    bl.forEach(s => h += '<a data-go=\"' + esc(s) + '\">' + esc(byId[s] ? byId[s].title : s) + '</a><br>');\n    h += '</div>';\n  }\n  if (n.body) {\n    h += '<div class=\"body\">' + marked.parse(n.body) + '</div>';\n  }\n  panel.innerHTML = DOMPurify.sanitize(h, {USE_PROFILES:{html:true}, FORBID_TAGS:['style','form','input','textarea','button','select','option'], FORBID_ATTR:['style'], SANITIZE_NAMED_PROPS:true});\n  panel.querySelectorAll('[data-go]').forEach(a => a.onclick = () => select(a.getAttribute('data-go')));\n  panel.querySelectorAll('a[href]').forEach(a => {\n    let target = a.getAttribute('href').replace(/^#|^\\.{0,2}\\//, '');\n    try { target = decodeURIComponent(target); } catch (_) { return; }\n    if (Object.hasOwn(byId, target)) {\n      a.setAttribute('href', '#' + target);\n      a.onclick = e => { e.preventDefault(); select(target); };\n    }\n  });\n}\n\nfunction select(id) {\n  const node = cy.getElementById(id);\n  if (node.length) { cy.elements().unselect(); node.select(); cy.animate({ center: { eles: node }, zoom: 1.2 }, { duration: 300 }); }\n  showNode(id);\n}\n\ncy.on('tap', 'node', e => select(e.target.id()));\n\ndocument.getElementById('search').addEventListener('input', e => {\n  const q = e.target.value.toLowerCase().trim();\n  cy.nodes().forEach(node => {\n    const n = byId[node.id()];\n    const hit = !q || n.title.toLowerCase().includes(q) || n.id.toLowerCase().includes(q) || (n.tags||[]).some(t => t.toLowerCase().includes(q));\n    node.toggleClass('dim', !hit);\n  });\n});\ntf.addEventListener('change', e => {\n  const t = e.target.value;\n  cy.nodes().forEach(node => node.toggleClass('dim', t && byId[node.id()].type !== t));\n});\ndocument.getElementById('layout').addEventListener('change', e => {\n  cy.layout({ name: e.target.value, animate: false }).run();\n});\n</script>\n</body>\n</html>\n")
+  match (try out.to_str()) {
+    .Ok(v) => v,
+    .Err(_) => "",
+  }
+}
+
+pub fn default_graph_config(move sections: Vec<str>, include_source_bodies: bool) -> GraphConfig {
+  let labels: Map<str, str> = Map.new()
+  for i in 0..sections.len() {
+    let s: str = sections.get_cloned(i) ?? ""
+    let label: str = if s == "sources" {
+      "Source"
+    } else if s.ends_with("s") && s.len() > 1 {
+      title_case(s[0..s.len() - 1].clone())
+    } else {
+      title_case(s)
+    }
+    labels.insert(move s, move label)
+  }
+  let hidden: Set<str> = Set.new()
+  let _ = hidden.insert("sources")
+  GraphConfig {
+    sections: move sections,
+    type_labels: move labels,
+    skip_files: Set.new(),
+    hidden_body_sections: move hidden,
+    include_source_bodies: include_source_bodies,
+  }
+}

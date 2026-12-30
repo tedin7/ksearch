@@ -1,5 +1,7 @@
 # ksearch
 
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/ksearch.svg)](https://bloodpkg.org/pkg/tedin7/ksearch/)
+
 Fast full-text Markdown search engine and interactive knowledge-graph HTTP server written in [Blood](https://github.com/anomalyco/blood).
 
 This is an independent project, written with AI assistance.

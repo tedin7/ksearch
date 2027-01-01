@@ -17,6 +17,15 @@
 
 Fast full-text Markdown search engine and interactive knowledge-graph HTTP server written in [Blood](https://github.com/anomalyco/blood).
 
+<p align="center">
+  <a href="https://tedin7.github.io/ksearch/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="ksearch live demo preview">
+    </picture>
+  </a>
+</p>
+
 This is an independent project, written with AI assistance.
 
 ## What it does

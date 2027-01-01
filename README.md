@@ -1,3 +1,18 @@
+<p align="center">
+  <a href="https://tedin7.github.io/ksearch/">
+    <img src="site/headline.png" alt="ksearch" width="838">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://tedin7.github.io/ksearch/"><strong>Website</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="skills/ksearch/SKILL.md">Agent Skill</a> ·
+  <a href="JOIN.md">Join</a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
 # ksearch
 
 Fast full-text Markdown search engine and interactive knowledge-graph HTTP server written in [Blood](https://github.com/anomalyco/blood).
@@ -32,3 +47,19 @@ blood build --release
 ## License
 
 MIT
+
+---
+
+## Agent Skill
+
+Give your coding agent exact knowledge of `ksearch`:
+
+```sh
+npx skills add tedin7/ksearch
+```
+
+## Help build it
+
+Pick an open issue at [https://github.com/tedin7/ksearch/issues](https://github.com/tedin7/ksearch/issues) or read [JOIN.md](JOIN.md), then send your agent:
+
+> Clone `https://github.com/tedin7/ksearch`, install the skill (`npx skills add tedin7/ksearch`), read `AGENTS.md`, pick an open `good first issue`, implement the smallest tested fix (`blood test && blood build --release`), and open a PR summary.

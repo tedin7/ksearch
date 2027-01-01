@@ -1,0 +1,29 @@
+# ksearch
+
+> Fast full-text Markdown search engine and interactive frontmatter knowledge-graph HTTP server written in Blood.
+
+- Homepage: https://tedin7.github.io/ksearch/
+- Repository: https://github.com/tedin7/ksearch
+- Latest tag: v0.1.0
+- License: MIT.
+
+## Install
+
+```sh
+git clone https://github.com/tedin7/ksearch.git && cd ksearch && blood build --release
+```
+
+## Verify
+
+```sh
+blood test && blood build --release
+```
+
+## Key Docs
+
+- [README](https://github.com/tedin7/ksearch/blob/main/README.md)
+- [Agent Skill](https://github.com/tedin7/ksearch/blob/main/skills/ksearch/SKILL.md)
+- [Contributing](https://github.com/tedin7/ksearch/blob/main/CONTRIBUTING.md)
+- [Join](https://github.com/tedin7/ksearch/blob/main/JOIN.md)
+- [Roadmap](https://github.com/tedin7/ksearch/blob/main/docs/ROADMAP.md)
+- [Security](https://github.com/tedin7/ksearch/blob/main/SECURITY.md)
